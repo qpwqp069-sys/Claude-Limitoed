@@ -1,11 +1,11 @@
 [package]
-name = "pixel_mascot"
-version = "1.0.0"
+name = "claude_limitoed"
+version = "2.0.0"
 edition = "2021"
-description = "Нативный пиксельный настольный маскот-оверлей для Windows на Rust"
+description = "Живой пиксельный настольный компаньон Claude-Limitoed на Rust с характером, именными таймерами, мониторингом CPU/RAM/GPU, защитой архивов и очисткой дисков"
 
 [[bin]]
-name = "PixelMascot"
+name = "Claude-Limitoed"
 path = "src/main.rs"
 
 [dependencies]
@@ -27,6 +27,8 @@ features = [
     "Win32_Foundation",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_LibraryLoader",
+    "Win32_System_Performance",
+    "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Input_KeyboardAndMouse",

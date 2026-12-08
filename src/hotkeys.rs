@@ -1,4 +1,4 @@
-//! Множественные глобальные горячие клавиши Windows через Win32 RegisterHotKey.
+//! Глобальные горячие клавиши Windows через Win32 RegisterHotKey.
 
 use std::collections::{HashMap, HashSet};
 use windows::Win32::Foundation::HWND;
@@ -12,7 +12,6 @@ pub enum HotkeyAction {
     ToggleMascot,
     ToggleSitActive,
     OpenHub,
-    RunScenario(usize),
 }
 
 pub fn parse_hotkey(shortcut: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {

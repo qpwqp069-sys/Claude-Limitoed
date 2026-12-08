@@ -60,15 +60,15 @@ impl MascotState {
             MascotState::Idle => "Покой (Idle)",
             MascotState::Walk => "Прогулка (Walk)",
             MascotState::Sit => "Сидит на окне (Sit)",
-            MascotState::Eat => "Ест файл (Eat)",
-            MascotState::Action => "Действие (Action)",
+            MascotState::Eat => "Перекус (Eat)",
+            MascotState::Action => "Действие / Прыжок (Action)",
             MascotState::Happy => "Радость / Поглаживание (Happy)",
             MascotState::Sleep => "Сон (Sleep)",
-            MascotState::Panic => "Паника / CPU (Panic)",
-            MascotState::Tired => "Одышка / Диск и RAM (Tired)",
+            MascotState::Panic => "Паника / Нагрузка (Panic)",
+            MascotState::Tired => "Одышка / RAM, GPU, Диск (Tired)",
             MascotState::Portal => "Портал появления (Portal)",
-            MascotState::Scold => "Ругается (Scold)",
-            MascotState::Guard => "Рыцарь / Защитник (Guard)",
+            MascotState::Scold => "Злится / Ругается (Scold)",
+            MascotState::Guard => "Рыцарь / Без пароля не пущу! (Guard)",
             MascotState::Curious => "Заинтересованный (Curious)",
         }
     }
@@ -79,8 +79,8 @@ impl MascotState {
             MascotState::Walk => 110,
             MascotState::Sit => 190,
             MascotState::Eat => 110,
-            MascotState::Action => 100,
-            MascotState::Happy => 120,
+            MascotState::Action => 95,
+            MascotState::Happy => 115,
             MascotState::Sleep => 220,
             MascotState::Panic => 75,
             MascotState::Tired => 180,
@@ -96,6 +96,7 @@ pub struct StateMachine {
     pub current: MascotState,
     pub cpu_panic: bool,
     pub ram_high: bool,
+    pub gpu_high: bool,
     pub disk_tired: bool,
     pub is_walking: bool,
     pub is_sitting: bool,
@@ -110,6 +111,7 @@ impl StateMachine {
             current: MascotState::Idle,
             cpu_panic: false,
             ram_high: false,
+            gpu_high: false,
             disk_tired: false,
             is_walking: false,
             is_sitting: false,
@@ -137,9 +139,16 @@ impl StateMachine {
         self.evaluate();
     }
 
-    pub fn set_system_flags(&mut self, cpu_panic: bool, ram_high: bool, disk_tired: bool) {
+    pub fn set_system_flags(
+        &mut self,
+        cpu_panic: bool,
+        ram_high: bool,
+        gpu_high: bool,
+        disk_tired: bool,
+    ) {
         self.cpu_panic = cpu_panic;
         self.ram_high = ram_high;
+        self.gpu_high = gpu_high;
         self.disk_tired = disk_tired;
         self.evaluate();
     }
@@ -190,7 +199,7 @@ impl StateMachine {
         if self.is_sitting {
             return MascotState::Sit;
         }
-        if self.disk_tired || self.ram_high {
+        if self.ram_high || self.gpu_high || self.disk_tired {
             return MascotState::Tired;
         }
         MascotState::Idle

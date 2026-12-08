@@ -6,6 +6,7 @@
 
 # Runtime user config & stomach storage
 /config/settings.json
+/config/dialogues.json
 /stomach/
 
 # OS / Editor junk

@@ -8,14 +8,17 @@ use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
-use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+    EnumChildWindows, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible,
 };
 
 const IGNORED_CLASSES: &[&str] = &[
@@ -34,6 +37,7 @@ pub struct WindowInfo {
     pub left: i32,
     pub top: i32,
     pub right: i32,
+    #[allow(dead_code)]
     pub bottom: i32,
     #[allow(dead_code)]
     pub pid: u32,
@@ -44,9 +48,6 @@ pub struct WindowInfo {
 impl WindowInfo {
     pub fn width(&self) -> i32 {
         self.right - self.left
-    }
-    pub fn height(&self) -> i32 {
-        self.bottom - self.top
     }
 }
 
@@ -235,6 +236,212 @@ impl WindowTracker {
             return false;
         }
         unsafe { IsWindow(HWND(hwnd_val as *mut c_void)).as_bool() }
+    }
+
+    /// Проверяет, запущено ли активное полноэкранное приложение/игра (для авто-стелса).
+    pub fn is_foreground_fullscreen(&mut self, ignore_hwnd: isize) -> Option<String> {
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.0.is_null() || hwnd.0 as isize == ignore_hwnd {
+                return None;
+            }
+            if !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                return None;
+            }
+
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == self.own_pid {
+                return None;
+            }
+
+            let mut cls_buf = [0u16; 128];
+            let cls_len = GetClassNameW(hwnd, &mut cls_buf) as usize;
+            let cls_name = String::from_utf16_lossy(&cls_buf[..cls_len]);
+            if IGNORED_CLASSES.contains(&cls_name.as_str()) {
+                return None;
+            }
+            if Self::is_cloaked(hwnd) {
+                return None;
+            }
+
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect).is_err() {
+                return None;
+            }
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                return None;
+            }
+            let mon = mi.rcMonitor;
+            let covers_monitor = rect.left <= mon.left + 1
+                && rect.top <= mon.top + 1
+                && rect.right >= mon.right - 1
+                && rect.bottom >= mon.bottom - 1;
+            if !covers_monitor {
+                return None;
+            }
+
+            let (proc_name, exe_path) = self.get_proc_info(pid);
+            let lower = proc_name.to_lowercase();
+            if lower.is_empty() || lower == "explorer.exe" || lower == "applicationframehost.exe" {
+                return None;
+            }
+            let cat = crate::persona::classify_process_category(&proc_name, &exe_path);
+            if matches!(
+                cat,
+                Some("app_ai_vibecode")
+                    | Some("app_explorer")
+                    | Some("app_taskmgr")
+                    | Some("app_vpn")
+                    | Some("app_messenger")
+                    | Some("app_montage_design")
+                    | Some("app_browser")
+                    | Some("app_torrent")
+            ) {
+                return None;
+            }
+            Some(proc_name)
+        }
+    }
+
+    /// Проверяет, открыт ли сейчас инструмент скриншотов (Ножницы / ScreenClippingHost / Lightshot / ShareX).
+    pub fn detect_screenshot_tool(&mut self, ignore_hwnd: isize) -> Option<String> {
+        unsafe {
+            let fg = GetForegroundWindow();
+            if !fg.0.is_null() && fg.0 as isize != ignore_hwnd && IsWindowVisible(fg).as_bool() {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(fg, Some(&mut pid));
+                if pid != 0 && pid != self.own_pid {
+                    let (proc_name, _) = self.get_proc_info(pid);
+                    let p_low = proc_name.to_lowercase();
+                    let tlen = GetWindowTextLengthW(fg);
+                    let title_low = if tlen > 0 {
+                        let mut tbuf = vec![0u16; (tlen + 1) as usize];
+                        let copied = GetWindowTextW(fg, &mut tbuf) as usize;
+                        String::from_utf16_lossy(&tbuf[..copied])
+                            .trim()
+                            .to_lowercase()
+                    } else {
+                        String::new()
+                    };
+                    let is_shot_proc = [
+                        "screenclippinghost",
+                        "snippingtool",
+                        "lightshot",
+                        "flameshot",
+                        "greenshot",
+                        "picpick",
+                        "joxi",
+                        "monosnap",
+                        "sharex",
+                    ]
+                    .iter()
+                    .any(|k| p_low.contains(k));
+                    let is_shot_title = [
+                        "набросок на фрагменте экрана",
+                        "ножницы",
+                        "snipping tool",
+                        "screen clipping",
+                        "snip & sketch",
+                        "снимок экрана",
+                    ]
+                    .iter()
+                    .any(|k| title_low.contains(k));
+                    if is_shot_proc || is_shot_title {
+                        return Some(if !proc_name.is_empty() {
+                            proc_name
+                        } else {
+                            "Ножницы".to_string()
+                        });
+                    }
+                }
+            }
+
+            // Страховка на случай, если окно оверлея Win+Shift+S ещё не забрало GetForegroundWindow
+            struct ClipSearch<'a> {
+                tracker: &'a mut WindowTracker,
+                ignore: isize,
+                found: Option<String>,
+            }
+            unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+                let ctx = &mut *(lparam.0 as *mut ClipSearch);
+                if hwnd.0 as isize == ctx.ignore || !IsWindowVisible(hwnd).as_bool() {
+                    return BOOL(1);
+                }
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                if pid != 0 && pid != ctx.tracker.own_pid {
+                    let (pn, _) = ctx.tracker.get_proc_info(pid);
+                    let pl = pn.to_lowercase();
+                    if pl.contains("screenclippinghost") {
+                        let mut rc = RECT::default();
+                        if GetWindowRect(hwnd, &mut rc).is_ok()
+                            && (rc.right - rc.left) >= 120
+                            && (rc.bottom - rc.top) >= 80
+                        {
+                            ctx.found = Some(pn);
+                            return BOOL(0);
+                        }
+                    }
+                }
+                BOOL(1)
+            }
+            let mut search = ClipSearch {
+                tracker: self,
+                ignore: ignore_hwnd,
+                found: None,
+            };
+            let _ = EnumWindows(Some(cb), LPARAM(&mut search as *mut ClipSearch as isize));
+            search.found
+        }
+    }
+
+    /// Читает видимый текст дочерних элементов окна/диалога (например, сообщение об ошибке пароля).
+    pub fn read_dialog_child_text(hwnd_val: isize) -> String {
+        if hwnd_val == 0 {
+            return String::new();
+        }
+        struct ChildCtx {
+            parts: Vec<String>,
+            total_chars: usize,
+        }
+        unsafe extern "system" fn cb(child: HWND, lparam: LPARAM) -> BOOL {
+            let ctx = &mut *(lparam.0 as *mut ChildCtx);
+            if ctx.parts.len() >= 24 || ctx.total_chars >= 1024 {
+                return BOOL(0);
+            }
+            if !IsWindowVisible(child).as_bool() {
+                return BOOL(1);
+            }
+            let len = GetWindowTextLengthW(child);
+            if len > 0 && len < 260 {
+                let mut buf = vec![0u16; (len + 1) as usize];
+                let copied = GetWindowTextW(child, &mut buf) as usize;
+                let s = String::from_utf16_lossy(&buf[..copied]).trim().to_string();
+                if !s.is_empty() {
+                    ctx.total_chars += s.chars().count();
+                    ctx.parts.push(s);
+                }
+            }
+            BOOL(1)
+        }
+        let mut ctx = ChildCtx {
+            parts: Vec::new(),
+            total_chars: 0,
+        };
+        unsafe {
+            let _ = EnumChildWindows(
+                HWND(hwnd_val as *mut c_void),
+                Some(cb),
+                LPARAM(&mut ctx as *mut ChildCtx as isize),
+            );
+        }
+        ctx.parts.join(" | ")
     }
 
     pub fn list_open_windows(&mut self) -> Vec<WindowInfo> {

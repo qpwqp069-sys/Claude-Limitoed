@@ -1,14 +1,8 @@
-//! Менеджер конфигурации приложения (чтение и запись config/settings.json).
+//! Менеджер конфигурации приложения Claude-Limitoed (чтение и запись config/settings.json).
 
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-
-pub const OLD_DEFAULT_SCENARIO_NAMES: &[&str] = &[
-    "Кино",
-    "Работа / Заметки",
-    "Поиск и Документация",
-];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Position {
@@ -19,52 +13,6 @@ pub struct Position {
 impl Default for Position {
     fn default() -> Self {
         Self { x: 420, y: 240 }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct ScenarioStep {
-    pub value: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct Scenario {
-    pub name: String,
-    #[serde(default)]
-    pub hotkey: String,
-    #[serde(default)]
-    pub steps: Vec<ScenarioStep>,
-    // Поля совместимости со старым форматом
-    #[serde(default, skip_serializing)]
-    pub exe_path: String,
-    #[serde(default, skip_serializing)]
-    pub url: String,
-}
-
-impl Scenario {
-    pub fn normalized_steps(&self) -> Vec<ScenarioStep> {
-        if !self.steps.is_empty() {
-            return self
-                .steps
-                .iter()
-                .filter(|s| !s.value.trim().is_empty())
-                .map(|s| ScenarioStep {
-                    value: s.value.trim().to_string(),
-                })
-                .collect();
-        }
-        let mut out = Vec::new();
-        if !self.exe_path.trim().is_empty() {
-            out.push(ScenarioStep {
-                value: self.exe_path.trim().to_string(),
-            });
-        }
-        if !self.url.trim().is_empty() {
-            out.push(ScenarioStep {
-                value: self.url.trim().to_string(),
-            });
-        }
-        out
     }
 }
 
@@ -80,16 +28,21 @@ pub struct Settings {
     pub always_on_top: bool,
     pub dock_to_active_window: bool,
     pub walk_enabled: bool,
+    pub auto_stealth_enabled: bool,
+    pub show_timer_hud: bool,
+    pub app_reactions_enabled: bool,
     pub context_reactions_enabled: bool,
+    pub ambient_chatter_enabled: bool,
+    pub chatter_level: String, // quiet | normal | lively
     pub archive_watch_enabled: bool,
     pub auto_export_clean_lists: bool,
     pub rustarch_path: String,
     pub hotkey: String,
     pub hotkey_sit_active: String,
     pub hotkey_hub: String,
-    pub drop_mode: String, // eat | ask | log_only | trash | launch
     pub cpu_panic_threshold: f32,
     pub ram_tired_threshold: f32,
+    pub gpu_tired_threshold: f32,
     pub disk_tired_threshold: f32,
     pub resource_poll_ms: u64,
     pub reminder_enabled: bool,
@@ -97,7 +50,6 @@ pub struct Settings {
     pub reminders: Vec<String>,
     pub sticky_note: String,
     pub position: Position,
-    pub scenarios: Vec<Scenario>,
 }
 
 fn default_rustarch_path() -> String {
@@ -115,8 +67,8 @@ fn default_rustarch_path() -> String {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            config_version: 4,
-            skin: "chef".to_string(),
+            config_version: 5,
+            skin: "vibecoder".to_string(),
             theme: "dark".to_string(),
             random_skin_on_open: true,
             scale: 0.62,
@@ -124,37 +76,40 @@ impl Default for Settings {
             always_on_top: true,
             dock_to_active_window: false,
             walk_enabled: true,
+            auto_stealth_enabled: true,
+            show_timer_hud: true,
+            app_reactions_enabled: true,
             context_reactions_enabled: true,
+            ambient_chatter_enabled: true,
+            chatter_level: "normal".to_string(),
             archive_watch_enabled: true,
             auto_export_clean_lists: true,
             rustarch_path: default_rustarch_path(),
             hotkey: "Ctrl+Shift+M".to_string(),
             hotkey_sit_active: "Ctrl+Shift+W".to_string(),
             hotkey_hub: "Ctrl+Shift+H".to_string(),
-            drop_mode: "eat".to_string(),
             cpu_panic_threshold: 85.0,
-            ram_tired_threshold: 90.0,
-            disk_tired_threshold: 90.0,
+            ram_tired_threshold: 88.0,
+            gpu_tired_threshold: 88.0,
+            disk_tired_threshold: 92.0,
             resource_poll_ms: 1500,
             reminder_enabled: true,
             reminder_interval_min: 30,
             reminders: vec![
-                "Попей воды!".to_string(),
-                "Спину выпрями!".to_string(),
+                "Попей воды, лимиты подождут!".to_string(),
+                "Выпрями спину, жук следит!".to_string(),
                 "Дай глазам отдохнуть 20 секунд!".to_string(),
             ],
             sticky_note: String::new(),
             position: Position::default(),
-            scenarios: Vec::new(),
         }
     }
 }
 
-/// Возвращает каталог для хранения настроек и желудка (portable рядом с .exe или %APPDATA%\PixelMascot).
+/// Каталог хранения настроек (portable рядом с .exe или %APPDATA%\Claude-Limitoed).
 pub fn data_root() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            // Если запускаем из target\release во время отладки — смотрим на portable, но поддерживаем запись
             let cfg_dir = dir.join("config");
             if fs::create_dir_all(&cfg_dir).is_ok() {
                 let probe = cfg_dir.join(".write_test");
@@ -166,7 +121,7 @@ pub fn data_root() -> PathBuf {
         }
     }
     let appdata = std::env::var("APPDATA").unwrap_or_else(|_| ".".to_string());
-    let fallback = Path::new(&appdata).join("PixelMascot");
+    let fallback = Path::new(&appdata).join("Claude-Limitoed");
     let _ = fs::create_dir_all(&fallback);
     fallback
 }
@@ -177,24 +132,30 @@ pub fn settings_path() -> PathBuf {
 
 pub fn migrate_settings(s: &mut Settings) -> bool {
     let mut changed = false;
-    if s.config_version < 4 {
+    if s.config_version < 5 {
         if s.config_version < 2 && (s.scale - 1.0).abs() < 0.01 {
             s.scale = 0.62;
         }
-        if s.config_version < 2 && s.drop_mode == "ask" {
-            s.drop_mode = "eat".to_string();
+        if s.skin == "worker" {
+            s.skin = "vibecoder".to_string();
         }
-        s.dock_to_active_window = false;
-        s.scenarios
-            .retain(|sc| !OLD_DEFAULT_SCENARIO_NAMES.contains(&sc.name.as_str()));
-        for sc in &mut s.scenarios {
-            sc.steps = sc.normalized_steps();
+        if !matches!(s.chatter_level.as_str(), "quiet" | "normal" | "lively") {
+            s.chatter_level = "normal".to_string();
         }
-        s.config_version = 4;
+        s.config_version = 5;
+        changed = true;
+    }
+    if s.skin == "worker" {
+        s.skin = "vibecoder".to_string();
         changed = true;
     }
     s.scale = s.scale.clamp(0.35, 1.80);
     s.opacity = s.opacity.clamp(0.25, 1.0);
+    s.cpu_panic_threshold = s.cpu_panic_threshold.clamp(20.0, 100.0);
+    s.ram_tired_threshold = s.ram_tired_threshold.clamp(25.0, 100.0);
+    s.gpu_tired_threshold = s.gpu_tired_threshold.clamp(25.0, 100.0);
+    s.disk_tired_threshold = s.disk_tired_threshold.clamp(30.0, 100.0);
+    s.resource_poll_ms = s.resource_poll_ms.clamp(500, 15000);
     changed
 }
 
@@ -239,5 +200,86 @@ pub fn save_settings(settings: &Settings) {
     }
     if let Ok(json) = serde_json::to_string_pretty(settings) {
         let _ = fs::write(path, json);
+    }
+}
+
+#[cfg(windows)]
+const AUTOSTART_SUBKEY: windows::core::PCWSTR =
+    windows::core::w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+#[cfg(windows)]
+const AUTOSTART_VAL_NAME: windows::core::PCWSTR = windows::core::w!("Claude-Limitoed");
+
+/// Проверяет, включён ли автозапуск Claude-Limitoed в реестре HKCU\...\Run.
+pub fn is_windows_autostart_enabled() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::ERROR_SUCCESS;
+        use windows::Win32::System::Registry::{
+            RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+        };
+        unsafe {
+            let mut hkey = HKEY::default();
+            if RegOpenKeyExW(HKEY_CURRENT_USER, AUTOSTART_SUBKEY, 0, KEY_READ, &mut hkey)
+                != ERROR_SUCCESS
+            {
+                return false;
+            }
+            let exists = RegQueryValueExW(hkey, AUTOSTART_VAL_NAME, None, None, None, None)
+                == ERROR_SUCCESS;
+            let _ = RegCloseKey(hkey);
+            exists
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Включает или отключает автозапуск Claude-Limitoed при входе пользователя в Windows.
+pub fn set_windows_autostart_enabled(enable: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+        use windows::Win32::System::Registry::{
+            RegCloseKey, RegCreateKeyW, RegDeleteValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+            REG_SZ,
+        };
+        unsafe {
+            let mut hkey = HKEY::default();
+            let err = RegCreateKeyW(HKEY_CURRENT_USER, AUTOSTART_SUBKEY, &mut hkey);
+            if err != ERROR_SUCCESS {
+                return Err(format!("Ошибка открытия реестра Windows: код {}", err.0));
+            }
+            let res = if enable {
+                let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+                let cmd = format!("\"{}\"", exe.to_string_lossy());
+                let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
+                let bytes = std::slice::from_raw_parts(
+                    wide.as_ptr() as *const u8,
+                    wide.len() * std::mem::size_of::<u16>(),
+                );
+                let s_err = RegSetValueExW(hkey, AUTOSTART_VAL_NAME, 0, REG_SZ, Some(bytes));
+                if s_err == ERROR_SUCCESS {
+                    Ok(())
+                } else {
+                    Err(format!("Ошибка записи автозапуска: код {}", s_err.0))
+                }
+            } else {
+                let d_err = RegDeleteValueW(hkey, AUTOSTART_VAL_NAME);
+                if d_err == ERROR_SUCCESS || d_err == ERROR_FILE_NOT_FOUND {
+                    Ok(())
+                } else {
+                    Err(format!("Ошибка удаления автозапуска: код {}", d_err.0))
+                }
+            };
+            let _ = RegCloseKey(hkey);
+            res
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enable;
+        Ok(())
     }
 }

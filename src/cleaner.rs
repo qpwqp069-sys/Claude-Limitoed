@@ -1,10 +1,9 @@
-//! Анализатор дисков и очистка папок на чистом Rust.
+//! Анализатор дисков, TEMP-папок и безопасная очистка мусора для Claude-Limitoed.
 
-use crate::shared::{HubCommand, SharedState};
-use crate::stomach::format_size;
+use crate::shared::{format_size, HubCommand, SharedState};
 use chrono::Local;
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -57,6 +56,7 @@ pub struct DriveSummary {
     pub free_bytes: u64,
     pub used_bytes: u64,
     pub used_pct: f32,
+    pub is_removable: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -110,14 +110,11 @@ pub fn is_drive_root(path: &Path) -> bool {
     trimmed.len() == 2 && trimmed.as_bytes().get(1) == Some(&b':')
 }
 
-/// Проверяет, «закинули» ли маскота (PixelMascot.exe) в постороннюю папку или корень доп. диска,
-/// чтобы автоматически предложить проверку и показать отчёт.
 pub fn should_auto_scan_exe_dir(exe_dir: &Path) -> bool {
     let norm = exe_dir.to_string_lossy().to_lowercase();
     if norm.trim().is_empty() {
         return false;
     }
-    // Не автозапускаем сканирование в системных, домашних и сборочных папках
     if norm.contains("\\target\\debug") || norm.contains("\\target\\release") {
         return false;
     }
@@ -135,6 +132,9 @@ pub fn should_auto_scan_exe_dir(exe_dir: &Path) -> bool {
         .unwrap_or_default();
 
     let protected_names = [
+        "claude-limitoed",
+        "forkshuklimitoed",
+        "pixelmascot",
         "maskotpc",
         "mascot_app_rust",
         "desktop",
@@ -158,6 +158,10 @@ pub fn should_auto_scan_exe_dir(exe_dir: &Path) -> bool {
 
 pub fn list_mounted_drives() -> Vec<DriveSummary> {
     let disks = Disks::new_with_refreshed_list();
+    drives_from_disks(&disks)
+}
+
+pub fn drives_from_disks(disks: &Disks) -> Vec<DriveSummary> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for d in disks.list() {
@@ -172,11 +176,19 @@ pub fn list_mounted_drives() -> Vec<DriveSummary> {
         let free = d.available_space();
         let used = total.saturating_sub(free);
         let used_pct = (used as f32 / total as f32) * 100.0;
+        let is_rem = d.is_removable();
         let label = d.name().to_string_lossy().trim().to_string();
+        let m_short = mount.trim_end_matches('\\');
         let name = if label.is_empty() {
-            mount.clone()
+            if is_rem {
+                format!("{} (USB)", m_short)
+            } else {
+                mount.clone()
+            }
+        } else if is_rem {
+            format!("{} (USB • {})", m_short, label)
         } else {
-            format!("{} ({})", mount.trim_end_matches('\\'), label)
+            format!("{} ({})", m_short, label)
         };
         out.push(DriveSummary {
             mount,
@@ -185,6 +197,7 @@ pub fn list_mounted_drives() -> Vec<DriveSummary> {
             free_bytes: free,
             used_bytes: used,
             used_pct,
+            is_removable: is_rem,
         });
     }
     out.sort_by(|a, b| a.mount.cmp(&b.mount));
@@ -209,7 +222,24 @@ pub fn disk_space_for_path(path: &Path) -> Option<(u64, u64, u64)> {
     best.map(|(_, t, f, u)| (t, f, u))
 }
 
-fn should_skip_dir(path: &Path) -> bool {
+pub fn system_temp_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut seen = HashSet::new();
+
+    let user_tmp = std::env::temp_dir();
+    if user_tmp.is_dir() && seen.insert(user_tmp.to_string_lossy().to_lowercase()) {
+        dirs.push(user_tmp);
+    }
+
+    let win_root = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let win_temp = Path::new(&win_root).join("Temp");
+    if win_temp.is_dir() && seen.insert(win_temp.to_string_lossy().to_lowercase()) {
+        dirs.push(win_temp);
+    }
+    dirs
+}
+
+fn should_skip_dir(path: &Path, is_disk_scan: bool) -> bool {
     let lower = path.to_string_lossy().to_lowercase();
     let name = path
         .file_name()
@@ -217,7 +247,7 @@ fn should_skip_dir(path: &Path) -> bool {
         .map(|s| s.to_lowercase())
         .unwrap_or_default();
 
-    matches!(
+    if matches!(
         name.as_str(),
         "$recycle.bin"
             | "system volume information"
@@ -227,37 +257,93 @@ fn should_skip_dir(path: &Path) -> bool {
             | "winsxs"
             | "servicing"
             | ".git"
-            | "stomach"
-    ) || lower.ends_with(":\\windows\\system32")
+    ) {
+        return true;
+    }
+
+    if lower.ends_with(":\\windows\\system32")
         || lower.ends_with(":\\windows\\syswow64")
         || lower.ends_with(":\\programdata\\microsoft\\windows defender")
+    {
+        return true;
+    }
+
+    // При скане целого системного диска обходим системные зоны (кроме Windows\Temp и AppData\Local\Temp)
+    if is_disk_scan
+        && ((lower.ends_with(":\\windows") && !lower.ends_with(":\\windows\\temp"))
+            || lower.ends_with(":\\program files")
+            || lower.ends_with(":\\program files (x86)")
+            || lower.ends_with(":\\programdata")
+            || lower.ends_with("\\appdata\\roaming"))
+    {
+        return true;
+    }
+
+    false
 }
 
-fn classify_cache_dir(dir_name_lower: &str) -> Option<(&'static str, CleanCategory, &'static str)> {
+fn classify_cache_dir(
+    path: &Path,
+    dir_name_lower: &str,
+) -> Option<(&'static str, CleanCategory, &'static str)> {
     match dir_name_lower {
-        "__pycache__" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache" => {
-            Some(("Кэш компиляции/линтера", CleanCategory::BuildCache, "Можно безопасно пересоздать"))
+        "__pycache__" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache" => Some((
+            "Кэш компиляции/линтера",
+            CleanCategory::BuildCache,
+            "Можно безопасно пересоздать",
+        )),
+        "node_modules" => {
+            let has_pkg = path
+                .parent()
+                .map(|p| p.join("package.json").exists())
+                .unwrap_or(false);
+            if has_pkg {
+                Some((
+                    "Зависимости Node.js (node_modules)",
+                    CleanCategory::BuildCache,
+                    "Восстанавливается через npm/pnpm install",
+                ))
+            } else {
+                None
+            }
         }
-        "node_modules" => Some((
-            "Зависимости Node.js (node_modules)",
-            CleanCategory::BuildCache,
-            "Восстанавливается через npm/pnpm install",
-        )),
-        "crashdumps" | "shadercache" | "gpucache" | "code cache" | "dawncache" => Some((
-            "Кэш / дампы сбоев",
+        "crashdumps" => Some((
+            "Дампы сбоев",
             CleanCategory::SafeJunk,
-            "Безопасный системный или браузерный кэш",
+            "Отчёты о старых сбоях программ — безопасно удалить",
         )),
-        "target" => Some((
-            "Папка сборки Rust (target)",
+        "shadercache" | "gpucache" | "code cache" | "dawncache" => Some((
+            "Кэш GPU/браузера (не отмечен)",
             CleanCategory::BuildCache,
-            "Промежуточные файлы cargo build",
+            "Активный кэш приложений (при желании пересоздастся)",
         )),
+        "target" => {
+            let has_cargo = path
+                .parent()
+                .map(|p| p.join("Cargo.toml").exists())
+                .unwrap_or(false);
+            if has_cargo {
+                Some((
+                    "Папка сборки Rust (target)",
+                    CleanCategory::BuildCache,
+                    "Промежуточные файлы cargo build",
+                ))
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
 
-fn classify_file(path: &Path, size: u64) -> Option<(CleanCategory, String)> {
+fn is_in_temp_context(path: &Path) -> bool {
+    path.components().any(|c| {
+        let s = c.as_os_str().to_string_lossy().to_lowercase();
+        matches!(s.as_str(), "temp" | "tmp" | "cache")
+    })
+}
+
+pub fn classify_file(path: &Path, size: u64) -> Option<(CleanCategory, String, bool)> {
     let name = path.file_name()?.to_string_lossy().to_string();
     let lower = name.to_lowercase();
     let ext = path
@@ -266,8 +352,26 @@ fn classify_file(path: &Path, size: u64) -> Option<(CleanCategory, String)> {
         .map(|s| s.to_lowercase())
         .unwrap_or_default();
 
-    // Исключаем сам бинарник и конфиги маскота
-    if lower == "pixelmascot.exe" || lower == "settings.json" || lower == "stomach_index.json" {
+    if matches!(
+        lower.as_str(),
+        "claude-limitoed.exe"
+            | "pixelmascot.exe"
+            | "settings.json"
+            | "dialogues.json"
+            | ".gitkeep"
+            | ".keep"
+            | "__init__.py"
+            | ".nomedia"
+            | "py.typed"
+            | ".placeholder"
+            | "pagefile.sys"
+            | "hiberfil.sys"
+            | "swapfile.sys"
+            | "dumpstack.log"
+            | "dumpstack.log.tmp"
+            | "bootmgr"
+            | "bootnxt"
+    ) {
         return None;
     }
 
@@ -276,6 +380,7 @@ fn classify_file(path: &Path, size: u64) -> Option<(CleanCategory, String)> {
         return Some((
             CleanCategory::SafeJunk,
             "Служебный временный файл оболочки/офиса".to_string(),
+            true,
         ));
     }
     if matches!(
@@ -285,18 +390,22 @@ fn classify_file(path: &Path, size: u64) -> Option<(CleanCategory, String)> {
         return Some((
             CleanCategory::SafeJunk,
             format!("Временный / незавершённый файл (.{})", ext),
+            true,
         ));
     }
     if ext == "log" && size >= 64 * 1024 {
         return Some((
             CleanCategory::SafeJunk,
             format!("Крупный журнал логов ({})", format_size(size)),
+            true,
         ));
     }
     if size == 0 {
+        // 0-байтные файлы помечаем, но автовыделяем только в Temp-контексте (чтобы не трогать маркеры в проектах)
         return Some((
             CleanCategory::SafeJunk,
             "Пустой файл нулевого размера (0 Б)".to_string(),
+            is_in_temp_context(path),
         ));
     }
 
@@ -310,16 +419,20 @@ fn classify_file(path: &Path, size: u64) -> Option<(CleanCategory, String)> {
         return Some((
             CleanCategory::InstallerOrArchive,
             "Установщик — обычно больше не нужен после установки".to_string(),
+            false,
         ));
     }
-    if matches!(ext.as_str(), "iso" | "img" | "cab" | "zip" | "7z" | "rar") && size >= 15 * 1024 * 1024 {
+    if matches!(ext.as_str(), "iso" | "img" | "cab" | "zip" | "7z" | "rar")
+        && size >= 15 * 1024 * 1024
+    {
         return Some((
             CleanCategory::InstallerOrArchive,
             format!("Крупный архив/образ (.{})", ext),
+            false,
         ));
     }
 
-    // 3) Дубликаты/копии скачиваний вида `file (1).ext` или `- копия`
+    // 3) Дубликаты/копии скачиваний
     if size >= 1024 * 1024
         && (lower.contains(" (1).")
             || lower.contains(" (2).")
@@ -329,6 +442,7 @@ fn classify_file(path: &Path, size: u64) -> Option<(CleanCategory, String)> {
         return Some((
             CleanCategory::DuplicateCopy,
             "Похоже на повторно скачанную копию файла".to_string(),
+            false,
         ));
     }
 
@@ -337,6 +451,7 @@ fn classify_file(path: &Path, size: u64) -> Option<(CleanCategory, String)> {
         return Some((
             CleanCategory::LargeFile,
             format!("Занимает много места ({})", format_size(size)),
+            false,
         ));
     }
 
@@ -380,19 +495,68 @@ fn dir_size_limited(dir: &Path, cancel: &AtomicBool, max_entries: usize) -> (u64
     (total, files)
 }
 
-/// Выполняет синхронный скан папки или диска с обновлением прогресса и отчёта.
+fn cap_candidates_by_category(mut all: Vec<CleanCandidate>) -> Vec<CleanCandidate> {
+    let mut safe = Vec::new();
+    let mut build = Vec::new();
+    let mut inst = Vec::new();
+    let mut dup = Vec::new();
+    let mut large = Vec::new();
+
+    for c in all.drain(..) {
+        match c.category {
+            CleanCategory::SafeJunk => safe.push(c),
+            CleanCategory::BuildCache => build.push(c),
+            CleanCategory::InstallerOrArchive => inst.push(c),
+            CleanCategory::DuplicateCopy => dup.push(c),
+            CleanCategory::LargeFile => large.push(c),
+        }
+    }
+
+    for list in [&mut safe, &mut build, &mut inst, &mut dup, &mut large] {
+        list.sort_by_key(|c| std::cmp::Reverse(c.size_bytes));
+    }
+    safe.truncate(150);
+    build.truncate(80);
+    inst.truncate(80);
+    dup.truncate(60);
+    large.truncate(80);
+
+    let mut out = Vec::with_capacity(safe.len() + build.len() + inst.len() + dup.len() + large.len());
+    out.extend(safe);
+    out.extend(build);
+    out.extend(inst);
+    out.extend(dup);
+    out.extend(large);
+    out
+}
+
+#[cfg(test)]
 pub fn scan_target(
     target: &Path,
     cancel: &AtomicBool,
+    on_progress: impl FnMut(&ScanReport),
+) -> ScanReport {
+    scan_targets(&[target.to_path_buf()], None, cancel, on_progress)
+}
+
+pub fn scan_targets(
+    targets: &[PathBuf],
+    label_override: Option<&str>,
+    cancel: &AtomicBool,
     mut on_progress: impl FnMut(&ScanReport),
 ) -> ScanReport {
-    let is_disk = is_drive_root(target);
-    let (disk_total, disk_free, disk_used) = disk_space_for_path(target).unwrap_or((0, 0, 0));
+    let primary = targets.first().cloned().unwrap_or_else(|| PathBuf::from("."));
+    let is_disk = targets.len() == 1 && is_drive_root(&primary);
+    let (disk_total, disk_free, disk_used) = disk_space_for_path(&primary).unwrap_or((0, 0, 0));
+
+    let display_target = label_override
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| primary.to_string_lossy().to_string());
 
     let mut report = ScanReport {
         is_scanning: true,
         has_results: false,
-        target_path: target.to_string_lossy().to_string(),
+        target_path: display_target,
         is_disk_scan: is_disk,
         disk_total_bytes: disk_total,
         disk_free_bytes: disk_free,
@@ -405,37 +569,41 @@ pub fn scan_target(
         ..Default::default()
     };
 
-    if !target.exists() || !target.is_dir() {
+    let valid_targets: Vec<PathBuf> = targets
+        .iter()
+        .filter(|p| p.exists() && p.is_dir())
+        .cloned()
+        .collect();
+    if valid_targets.is_empty() {
         report.is_scanning = false;
-        report.health_verdict = format!("Путь не найден: {}", target.display());
+        report.health_verdict = format!("Путь не найден: {}", primary.display());
         return report;
     }
 
-    // Определяем прямые подпапки для расчёта "Топ-5 самых тяжёлых папок"
-    let mut top_child_sizes: Vec<(String, u64)> = Vec::new();
-    let root_comp_count = target.components().count();
-
     let max_total_entries = if is_disk { 250_000usize } else { 120_000usize };
-    let mut stack: Vec<(PathBuf, usize)> = vec![(target.to_path_buf(), 0)];
-    let mut last_emit = Instant::now();
-    let mut child_accum: std::collections::HashMap<PathBuf, u64> = std::collections::HashMap::new();
-    let mut direct_children: Vec<PathBuf> = Vec::new();
+    let mut queue: VecDeque<(PathBuf, usize, Option<PathBuf>)> = VecDeque::new();
+    let mut child_accum: HashMap<PathBuf, u64> = HashMap::new();
 
-    if let Ok(rd) = fs::read_dir(target) {
-        for entry in rd.flatten() {
-            if let Ok(ft) = entry.file_type() {
-                if ft.is_dir() && !ft.is_symlink() && !should_skip_dir(&entry.path()) {
-                    direct_children.push(entry.path());
-                    child_accum.insert(entry.path(), 0);
+    for root in &valid_targets {
+        if let Ok(rd) = fs::read_dir(root) {
+            for entry in rd.flatten() {
+                if let Ok(ft) = entry.file_type() {
+                    let ep = entry.path();
+                    if ft.is_dir() && !ft.is_symlink() && !should_skip_dir(&ep, is_disk) {
+                        child_accum.insert(ep, 0);
+                    }
                 }
             }
         }
+        queue.push_back((root.clone(), 0, None));
     }
 
     let mut visited_entries = 0usize;
     let mut candidates: Vec<CleanCandidate> = Vec::new();
+    let mut last_emit = Instant::now();
 
-    while let Some((dir, depth)) = stack.pop() {
+    // Обход в ширину (BFS), чтобы при скане диска равномерно видеть все корневые ветки
+    while let Some((dir, depth, top_bucket_opt)) = queue.pop_front() {
         if cancel.load(Ordering::Relaxed) || visited_entries >= max_total_entries {
             break;
         }
@@ -457,8 +625,18 @@ pub fn scan_target(
                 continue;
             }
 
+            let bucket = if depth == 0 {
+                if child_accum.contains_key(&p) {
+                    Some(p.clone())
+                } else {
+                    None
+                }
+            } else {
+                top_bucket_opt.clone()
+            };
+
             if ft.is_dir() {
-                if should_skip_dir(&p) {
+                if should_skip_dir(&p, is_disk) {
                     continue;
                 }
                 let lower_name = p
@@ -467,20 +645,23 @@ pub fn scan_target(
                     .map(|s| s.to_lowercase())
                     .unwrap_or_default();
 
-                // Проверяем кэш-папки целиком (чтобы не дробить node_modules на тысячи файлов)
-                if let Some((title, cat, reason)) = classify_cache_dir(&lower_name) {
+                if let Some((title, cat, reason)) = classify_cache_dir(&p, &lower_name) {
                     let (sz, cnt) = dir_size_limited(&p, cancel, 25_000);
                     report.files_scanned += cnt;
                     report.scanned_bytes += sz;
-                    if let Some(top_bucket) = find_top_child(&p, root_comp_count, &child_accum) {
-                        if let Some(acc) = child_accum.get_mut(&top_bucket) {
+                    if let Some(ref b) = bucket {
+                        if let Some(acc) = child_accum.get_mut(b) {
                             *acc += sz;
                         }
                     }
                     if sz >= 256 * 1024 || cat == CleanCategory::SafeJunk {
                         candidates.push(CleanCandidate {
                             path: p.to_string_lossy().to_string(),
-                            name: format!("{} ({} ф.)", p.file_name().unwrap_or_default().to_string_lossy(), cnt),
+                            name: format!(
+                                "{} ({} ф.)",
+                                p.file_name().unwrap_or_default().to_string_lossy(),
+                                cnt
+                            ),
                             size_bytes: sz,
                             is_dir: true,
                             category: cat,
@@ -491,23 +672,22 @@ pub fn scan_target(
                     continue;
                 }
 
-                // Не уходим слишком глубоко в Windows/AppData если это скан всего диска
                 let max_depth = if is_disk { 10 } else { 18 };
                 if depth < max_depth {
-                    stack.push((p, depth + 1));
+                    queue.push_back((p, depth + 1, bucket));
                 }
             } else if ft.is_file() {
                 let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
                 report.files_scanned += 1;
                 report.scanned_bytes += size;
 
-                if let Some(top_bucket) = find_top_child(&p, root_comp_count, &child_accum) {
-                    if let Some(acc) = child_accum.get_mut(&top_bucket) {
+                if let Some(ref b) = bucket {
+                    if let Some(acc) = child_accum.get_mut(b) {
                         *acc += size;
                     }
                 }
 
-                if let Some((cat, reason)) = classify_file(&p, size) {
+                if let Some((cat, reason, preselected)) = classify_file(&p, size) {
                     let name = p
                         .file_name()
                         .and_then(|n| n.to_str())
@@ -520,7 +700,7 @@ pub fn scan_target(
                         is_dir: false,
                         category: cat,
                         reason,
-                        selected: cat.is_safe_default(),
+                        selected: preselected,
                     });
                 }
             }
@@ -532,30 +712,22 @@ pub fn scan_target(
         }
     }
 
-    // Сортируем кандидатов: сначала SafeJunk по убыванию размера, затем остальные по убыванию размера
-    candidates.sort_by(|a, b| {
-        let a_safe = a.category == CleanCategory::SafeJunk;
-        let b_safe = b.category == CleanCategory::SafeJunk;
-        b_safe
-            .cmp(&a_safe)
-            .then_with(|| b.size_bytes.cmp(&a.size_bytes))
-    });
-    candidates.truncate(350);
-
-    for (folder, sz) in child_accum {
-        if sz > 0 {
+    let mut top_child_sizes: Vec<(String, u64)> = child_accum
+        .into_iter()
+        .filter(|(_, sz)| *sz > 0)
+        .map(|(folder, sz)| {
             let lbl = folder
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("folder")
                 .to_string();
-            top_child_sizes.push((lbl, sz));
-        }
-    }
-    top_child_sizes.sort_by(|a, b| b.1.cmp(&a.1));
+            (lbl, sz)
+        })
+        .collect();
+    top_child_sizes.sort_by_key(|a| std::cmp::Reverse(a.1));
     top_child_sizes.truncate(5);
 
-    report.items = candidates;
+    report.items = cap_candidates_by_category(candidates);
     report.top_folders = top_child_sizes;
     report.is_scanning = false;
     report.has_results = true;
@@ -600,33 +772,42 @@ pub fn scan_target(
     report
 }
 
-fn find_top_child(
-    p: &Path,
-    root_comp_count: usize,
-    buckets: &std::collections::HashMap<PathBuf, u64>,
-) -> Option<PathBuf> {
-    let mut cur = PathBuf::new();
-    for (idx, comp) in p.components().enumerate() {
-        cur.push(comp);
-        if idx == root_comp_count {
-            return buckets.contains_key(&cur).then_some(cur);
-        }
-    }
-    None
+pub fn start_background_scan(target: PathBuf, shared: Arc<Mutex<SharedState>>) {
+    let is_disk = is_drive_root(&target);
+    let label = target.to_string_lossy().to_string();
+    start_background_scan_impl(vec![target], None, is_disk, label, shared);
 }
 
-pub fn start_background_scan(
-    target: PathBuf,
+pub fn start_background_temp_scan(shared: Arc<Mutex<SharedState>>) {
+    let temps = system_temp_dirs();
+    start_background_scan_impl(
+        temps,
+        Some("Временные файлы (TEMP)"),
+        false,
+        "Временные файлы (TEMP)".to_string(),
+        shared,
+    );
+}
+
+fn start_background_scan_impl(
+    targets: Vec<PathBuf>,
+    label_override: Option<&'static str>,
+    is_disk: bool,
+    log_label: String,
     shared: Arc<Mutex<SharedState>>,
-    cancel_flag: Arc<AtomicBool>,
 ) {
-    cancel_flag.store(false, Ordering::Relaxed);
-    let auto_export = {
+    let (my_gen, cancel_flag, auto_export) = {
         let mut st = shared.lock().unwrap();
-        let is_disk = is_drive_root(&target);
+        // Отменяем прошлый воркер и заводим новый изолированный флаг + поколение
+        st.scan_cancel.store(true, Ordering::Relaxed);
+        st.scan_generation = st.scan_generation.saturating_add(1);
+        let gen = st.scan_generation;
+        let fresh_cancel = Arc::new(AtomicBool::new(false));
+        st.scan_cancel = Arc::clone(&fresh_cancel);
+
         st.scan_report = ScanReport {
             is_scanning: true,
-            target_path: target.to_string_lossy().to_string(),
+            target_path: log_label.clone(),
             is_disk_scan: is_disk,
             health_verdict: if is_disk {
                 "Запущена проверка диска...".to_string()
@@ -638,18 +819,24 @@ pub fn start_background_scan(
         st.cleaner_drives = list_mounted_drives();
         st.push_log(&format!(
             "{}: {}",
-            if is_disk { "Проверка диска" } else { "Сканирование папки" },
-            target.display()
+            if is_disk {
+                "Проверка диска"
+            } else {
+                "Сканирование"
+            },
+            log_label
         ));
         st.request_hub_repaint();
-        st.settings.auto_export_clean_lists
+        (gen, fresh_cancel, st.settings.auto_export_clean_lists)
     };
 
-    let cancel_worker = Arc::clone(&cancel_flag);
     std::thread::spawn(move || {
         let shared_prog = Arc::clone(&shared);
-        let mut final_report = scan_target(&target, &cancel_worker, |prog| {
+        let mut final_report = scan_targets(&targets, label_override, &cancel_flag, |prog| {
             let mut st = shared_prog.lock().unwrap();
+            if st.scan_generation != my_gen {
+                return;
+            }
             st.scan_report.files_scanned = prog.files_scanned;
             st.scan_report.dirs_scanned = prog.dirs_scanned;
             st.scan_report.scanned_bytes = prog.scanned_bytes;
@@ -659,8 +846,12 @@ pub fn start_background_scan(
         let item_count = final_report.items.len();
         let reclaimable_bytes = final_report.total_reclaimable_bytes();
         let safe_junk_bytes = final_report.safe_junk_bytes();
-        let is_disk = final_report.is_disk_scan;
         let target_str = final_report.target_path.clone();
+
+        let still_current = shared.lock().unwrap().scan_generation == my_gen;
+        if !still_current {
+            return;
+        }
 
         if auto_export && final_report.has_results {
             if let Ok(folder_path) = export_cleanup_lists(&final_report, None) {
@@ -673,35 +864,35 @@ pub fn start_background_scan(
             }
         }
 
-        {
-            let mut st = shared.lock().unwrap();
-            let exported_note = if !final_report.exported_dir.is_empty() {
-                format!(" | Списки: {}", final_report.exported_dir)
-            } else {
-                String::new()
-            };
-            st.scan_report = final_report;
-            st.cleaner_drives = list_mounted_drives();
-            st.push_log(&format!(
-                "Скан завершён ({}): найдено {} шт., всего {}{}",
-                target_str,
-                item_count,
-                format_size(reclaimable_bytes),
-                exported_note
-            ));
-            st.send_command(HubCommand::ScanFinished {
-                target: target_str,
-                is_disk,
-                item_count,
-                reclaimable_bytes,
-                safe_junk_bytes,
-            });
-            st.request_hub_repaint();
+        let mut st = shared.lock().unwrap();
+        if st.scan_generation != my_gen {
+            return;
         }
+        let exported_note = if !final_report.exported_dir.is_empty() {
+            format!(" | Списки: {}", final_report.exported_dir)
+        } else {
+            String::new()
+        };
+        st.scan_report = final_report;
+        st.cleaner_drives = list_mounted_drives();
+        st.push_log(&format!(
+            "Скан завершён ({}): найдено {} шт., всего {}{}",
+            target_str,
+            item_count,
+            format_size(reclaimable_bytes),
+            exported_note
+        ));
+        st.send_command(HubCommand::ScanFinished {
+            target: target_str,
+            is_disk,
+            item_count,
+            reclaimable_bytes,
+            safe_junk_bytes,
+        });
+        st.request_hub_repaint();
     });
 }
 
-/// Возвращает путь к Рабочему столу текущего пользователя Windows.
 pub fn get_desktop_path() -> PathBuf {
     let mut buf = [0u16; 260];
     unsafe {
@@ -725,9 +916,8 @@ pub fn get_desktop_path() -> PathBuf {
     PathBuf::from(".")
 }
 
-/// Корневая папка для списков очистки на Рабочем столе.
 pub fn desktop_reports_dir() -> PathBuf {
-    get_desktop_path().join("PixelMascot_Списки_очистки")
+    get_desktop_path().join("ClaudeLimitoed_Списки_очистки")
 }
 
 #[derive(Serialize)]
@@ -764,9 +954,7 @@ fn sanitize_label(target: &str) -> String {
     let raw = if is_drive_root(p) {
         format!(
             "Диск_{}",
-            target
-                .trim_end_matches(['\\', '/'])
-                .replace(':', "")
+            target.trim_end_matches(['\\', '/']).replace(':', "")
         )
     } else {
         p.file_name()
@@ -776,12 +964,19 @@ fn sanitize_label(target: &str) -> String {
             .to_string()
     };
     raw.chars()
-        .map(|c| if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') { '_' } else { c })
+        .map(|c| {
+            if matches!(
+                c,
+                '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'
+            ) {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect()
 }
 
-/// Создаёт папку со списками («Можно удалять», «Нежелательно удалять», Markdown для ИИ и JSON).
-/// Если `base_dir` == None, сохраняет в `Рабочий стол\PixelMascot_Списки_очистки\Проверка_<...>\`.
 pub fn export_cleanup_lists(
     report: &ScanReport,
     base_dir_override: Option<&Path>,
@@ -789,12 +984,14 @@ pub fn export_cleanup_lists(
     let base = base_dir_override
         .map(|p| p.to_path_buf())
         .unwrap_or_else(desktop_reports_dir);
-    fs::create_dir_all(&base).map_err(|e| format!("Не удалось создать папку на Рабочем столе: {}", e))?;
+    fs::create_dir_all(&base)
+        .map_err(|e| format!("Не удалось создать папку на Рабочем столе: {}", e))?;
 
     let stamp = Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
     let tag = sanitize_label(&report.target_path);
     let report_dir = base.join(format!("Проверка_{}_{}", tag, stamp));
-    fs::create_dir_all(&report_dir).map_err(|e| format!("Не удалось создать подпапку отчёта: {}", e))?;
+    fs::create_dir_all(&report_dir)
+        .map_err(|e| format!("Не удалось создать подпапку отчёта: {}", e))?;
 
     let mut safe_list = Vec::new();
     let mut review_list = Vec::new();
@@ -810,11 +1007,13 @@ pub fn export_cleanup_lists(
         }
     }
 
-    // 1) Полный отчёт для нейросетей (Markdown)
     let mut md = String::new();
-    md.push_str("# Отчёт PixelMascot по очистке папки / проверке диска\n\n");
-    md.push_str("> **Подсказка для ИИ:** Пользователь передал этот отчёт, чтобы понять, какие файлы/папки можно безопасно удалить, а какие удалять **нежелательно** или опасно. Разбери пункты по разделам ниже и дай чёткие рекомендации.\n\n");
-    md.push_str(&format!("- **Дата проверки:** {}\n", Local::now().format("%d.%m.%Y %H:%M:%S")));
+    md.push_str("# Отчёт Claude-Limitoed по очистке папки / проверке диска\n\n");
+    md.push_str("> **Подсказка для ИИ:** Пользователь передал этот отчёт, чтобы понять, какие файлы/папки можно безопасно удалить, а какие удалять **нежелательно** или опасно.\n\n");
+    md.push_str(&format!(
+        "- **Дата проверки:** {}\n",
+        Local::now().format("%d.%m.%Y %H:%M:%S")
+    ));
     md.push_str(&format!("- **Проверенный путь:** `{}`\n", report.target_path));
     md.push_str(&format!(
         "- **Просканировано:** {} файлов, {} папок (общий объём {})\n",
@@ -864,7 +1063,6 @@ pub fn export_cleanup_lists(
         review_list.len(),
         format_size(review_list.iter().map(|i| i.size_bytes).sum())
     ));
-    md.push_str("_(Кэши сборки `node_modules`/`target`/`__pycache__`, старые установщики, архивы и повторные копии. Перед удалением проверь, не лежат ли там нужные архивы или рабочие сборки.)_\n\n");
     if review_list.is_empty() {
         md.push_str("_Кандидатов в этой категории нет._\n\n");
     } else {
@@ -885,7 +1083,6 @@ pub fn export_cleanup_lists(
         keep_careful_list.len(),
         format_size(keep_careful_list.iter().map(|i| i.size_bytes).sum())
     ));
-    md.push_str("_(Крупные файлы > 50 МБ — здесь часто хранятся игры, видео, сохранения, проекты или образы. Также никогда не удаляйте вручную системные папки Windows, System32, WinSxS, Program Files, AppData.)_\n\n");
     if keep_careful_list.is_empty() {
         md.push_str("_Крупных нежелательных для случайного удаления файлов не найдено._\n");
     } else {
@@ -902,13 +1099,12 @@ pub fn export_cleanup_lists(
     fs::write(report_dir.join("ДЛЯ_ИИ_ПОЛНЫЙ_ОТЧЁТ.md"), md)
         .map_err(|e| format!("Ошибка записи ДЛЯ_ИИ_ПОЛНЫЙ_ОТЧЁТ.md: {}", e))?;
 
-    // 2) Простой список "МОЖНО_УДАЛЯТЬ.txt"
     let mut del_txt = String::new();
     del_txt.push_str(&format!(
         "=== ФАЙЛЫ И ПАПКИ, КОТОРЫЕ МОЖНО УДАЛИТЬ ({}) ===\n",
         report.target_path
     ));
-    del_txt.push_str("1) БЕЗОПАСНЫЙ МУСОР (можно удалять сразу в Корзину):\n");
+    del_txt.push_str("1) БЕЗОПАСНЫЙ МУСОР:\n");
     if safe_list.is_empty() {
         del_txt.push_str("  (не найдено)\n");
     } else {
@@ -921,7 +1117,7 @@ pub fn export_cleanup_lists(
             ));
         }
     }
-    del_txt.push_str("\n2) УСЛОВНО МОЖНО УДАЛИТЬ ПОСЛЕ ПРОВЕРКИ (кэш сборки, старые установщики, архивы, копии):\n");
+    del_txt.push_str("\n2) УСЛОВНО МОЖНО УДАЛИТЬ ПОСЛЕ ПРОВЕРКИ:\n");
     if review_list.is_empty() {
         del_txt.push_str("  (не найдено)\n");
     } else {
@@ -938,13 +1134,11 @@ pub fn export_cleanup_lists(
     fs::write(report_dir.join("МОЖНО_УДАЛЯТЬ.txt"), del_txt)
         .map_err(|e| format!("Ошибка записи МОЖНО_УДАЛЯТЬ.txt: {}", e))?;
 
-    // 3) Простой список "НЕЖЕЛАТЕЛЬНО_УДАЛЯТЬ.txt"
     let mut keep_txt = String::new();
     keep_txt.push_str(&format!(
         "=== ФАЙЛЫ, КОТОРЫЕ НЕЖЕЛАТЕЛЬНО УДАЛЯТЬ БЕЗ ПРОВЕРКИ ({}) ===\n",
         report.target_path
     ));
-    keep_txt.push_str("Эти крупные файлы могут быть важными личными данными, проектами, играми или базами:\n");
     if keep_careful_list.is_empty() {
         keep_txt.push_str("  (крупных >50 МБ файлов в зоне риска не найдено)\n");
     } else {
@@ -960,12 +1154,10 @@ pub fn export_cleanup_lists(
     keep_txt.push_str("\nСИСТЕМНЫЕ ЗОНЫ, КОТОРЫЕ ЗАПРЕЩЕНО УДАЛЯТЬ ВРУЧНУЮ:\n");
     keep_txt.push_str("  - C:\\Windows, C:\\Windows\\System32, C:\\Windows\\WinSxS\n");
     keep_txt.push_str("  - C:\\Program Files и C:\\Program Files (x86)\n");
-    keep_txt.push_str("  - C:\\ProgramData и скрытые папки AppData\\Roaming (настройки программ и сохранения)\n");
-    keep_txt.push_str("  - $Recycle.Bin и System Volume Information (служебные каталоги диска)\n");
+    keep_txt.push_str("  - C:\\ProgramData и AppData\\Roaming\n");
     fs::write(report_dir.join("НЕЖЕЛАТЕЛЬНО_УДАЛЯТЬ.txt"), keep_txt)
         .map_err(|e| format!("Ошибка записи НЕЖЕЛАТЕЛЬНО_УДАЛЯТЬ.txt: {}", e))?;
 
-    // 4) JSON для точного анализа скриптами или ИИ
     fn to_entry(it: &CleanCandidate) -> JsonReportEntry<'_> {
         JsonReportEntry {
             path: &it.path,
@@ -997,15 +1189,14 @@ pub fn export_cleanup_lists(
             .map(|(n, sz)| (n.as_str(), *sz, format_size(*sz)))
             .collect(),
     };
-    if let Ok(json_str) = serde_json::to_string_pretty(&json_obj) {
-        let _ = fs::write(report_dir.join("ОТЧЁТ_СТРУКТУРА.json"), json_str);
-    }
+    let json_str = serde_json::to_string_pretty(&json_obj)
+        .map_err(|e| format!("Ошибка сериализации JSON: {}", e))?;
+    fs::write(report_dir.join("ОТЧЁТ_СТРУКТУРА.json"), json_str)
+        .map_err(|e| format!("Ошибка записи ОТЧЁТ_СТРУКТУРА.json: {}", e))?;
 
     Ok(report_dir)
 }
 
-/// Удаляет выбранные файлы/папки в Корзину Windows (или навсегда).
-/// Возвращает (успешно, ошибок, освобождено_байт, сообщения_об_ошибках).
 pub fn execute_clean(
     candidates: &[CleanCandidate],
     permanent: bool,

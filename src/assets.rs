@@ -1,7 +1,7 @@
 //! Встроенные PNG-ресурсы и быстрый кеширующий движок пиксельных анимаций.
 //!
 //! Все спрайты и 8-кадровые sprite-sheets вшиты прямо в бинарник через include_bytes!,
-//! что обеспечивает мгновенный запуск и отсутствие внешних зависимостей.
+//! что обеспечивает мгновенный запуск без внешних файлов рядом с .exe.
 
 use crate::state_machine::MascotState;
 use image::ImageFormat;
@@ -18,7 +18,7 @@ pub enum SkinId {
     Chef,
     Mage,
     Detective,
-    Worker,
+    VibeCoder,
 }
 
 impl SkinId {
@@ -26,14 +26,14 @@ impl SkinId {
         SkinId::Chef,
         SkinId::Mage,
         SkinId::Detective,
-        SkinId::Worker,
+        SkinId::VibeCoder,
     ];
 
     pub fn from_str(s: &str) -> Self {
-        match s {
+        match s.trim().to_lowercase().as_str() {
             "mage" => SkinId::Mage,
             "detective" => SkinId::Detective,
-            "worker" => SkinId::Worker,
+            "worker" | "vibecoder" => SkinId::VibeCoder,
             _ => SkinId::Chef,
         }
     }
@@ -43,16 +43,25 @@ impl SkinId {
             SkinId::Chef => "chef",
             SkinId::Mage => "mage",
             SkinId::Detective => "detective",
-            SkinId::Worker => "worker",
+            SkinId::VibeCoder => "vibecoder",
         }
     }
 
     pub fn display_name(self) -> &'static str {
         match self {
-            SkinId::Chef => "Гурман (Повар)",
-            SkinId::Mage => "Магия и Хаос (Маг)",
-            SkinId::Detective => "Детектив (Сыщик)",
-            SkinId::Worker => "Работяга",
+            SkinId::Chef => "Повар",
+            SkinId::Mage => "Маг",
+            SkinId::Detective => "Детектив",
+            SkinId::VibeCoder => "Вайбкодер",
+        }
+    }
+
+    pub fn role_badge(self) -> &'static str {
+        match self {
+            SkinId::Chef => "Гурман • Готовит и напоминает поесть",
+            SkinId::Mage => "Арканист • Читает заклятия над ОЗУ",
+            SkinId::Detective => "Сыщик • Ищет игры и открытые архивы",
+            SkinId::VibeCoder => "Жук Лимитоед • Живёт на промптах и дедлайнах",
         }
     }
 }
@@ -120,19 +129,19 @@ fn sheet_bytes(skin: SkinId, state: MascotState) -> &'static [u8] {
         (SkinId::Detective, MascotState::Guard) => embed_sheet!("detective", "guard"),
         (SkinId::Detective, MascotState::Curious) => embed_sheet!("detective", "curious"),
 
-        (SkinId::Worker, MascotState::Idle) => embed_sheet!("worker", "idle"),
-        (SkinId::Worker, MascotState::Walk) => embed_sheet!("worker", "walk"),
-        (SkinId::Worker, MascotState::Sit) => embed_sheet!("worker", "sit"),
-        (SkinId::Worker, MascotState::Eat) => embed_sheet!("worker", "eat"),
-        (SkinId::Worker, MascotState::Action) => embed_sheet!("worker", "action"),
-        (SkinId::Worker, MascotState::Happy) => embed_sheet!("worker", "happy"),
-        (SkinId::Worker, MascotState::Sleep) => embed_sheet!("worker", "sleep"),
-        (SkinId::Worker, MascotState::Panic) => embed_sheet!("worker", "panic"),
-        (SkinId::Worker, MascotState::Tired) => embed_sheet!("worker", "tired"),
-        (SkinId::Worker, MascotState::Portal) => embed_sheet!("worker", "portal"),
-        (SkinId::Worker, MascotState::Scold) => embed_sheet!("worker", "scold"),
-        (SkinId::Worker, MascotState::Guard) => embed_sheet!("worker", "guard"),
-        (SkinId::Worker, MascotState::Curious) => embed_sheet!("worker", "curious"),
+        (SkinId::VibeCoder, MascotState::Idle) => embed_sheet!("worker", "idle"),
+        (SkinId::VibeCoder, MascotState::Walk) => embed_sheet!("worker", "walk"),
+        (SkinId::VibeCoder, MascotState::Sit) => embed_sheet!("worker", "sit"),
+        (SkinId::VibeCoder, MascotState::Eat) => embed_sheet!("worker", "eat"),
+        (SkinId::VibeCoder, MascotState::Action) => embed_sheet!("worker", "action"),
+        (SkinId::VibeCoder, MascotState::Happy) => embed_sheet!("worker", "happy"),
+        (SkinId::VibeCoder, MascotState::Sleep) => embed_sheet!("worker", "sleep"),
+        (SkinId::VibeCoder, MascotState::Panic) => embed_sheet!("worker", "panic"),
+        (SkinId::VibeCoder, MascotState::Tired) => embed_sheet!("worker", "tired"),
+        (SkinId::VibeCoder, MascotState::Portal) => embed_sheet!("worker", "portal"),
+        (SkinId::VibeCoder, MascotState::Scold) => embed_sheet!("worker", "scold"),
+        (SkinId::VibeCoder, MascotState::Guard) => embed_sheet!("worker", "guard"),
+        (SkinId::VibeCoder, MascotState::Curious) => embed_sheet!("worker", "curious"),
     }
 }
 
@@ -141,7 +150,7 @@ pub fn cutout_bytes(skin: SkinId) -> &'static [u8] {
         SkinId::Chef => include_bytes!("../assets/cutouts/chef.png"),
         SkinId::Mage => include_bytes!("../assets/cutouts/mage.png"),
         SkinId::Detective => include_bytes!("../assets/cutouts/detective.png"),
-        SkinId::Worker => include_bytes!("../assets/cutouts/worker.png"),
+        SkinId::VibeCoder => include_bytes!("../assets/cutouts/worker.png"),
     }
 }
 
@@ -153,10 +162,12 @@ pub fn ui_font_bytes() -> &'static [u8] {
     include_bytes!("../assets/fonts/Nunito-Regular.ttf")
 }
 
+pub fn dialogues_json_bytes() -> &'static [u8] {
+    include_bytes!("../assets/dialogues.json")
+}
+
 pub struct AssetBank {
     sheets: HashMap<(SkinId, MascotState), Vec<RawFrame>>,
-    #[allow(dead_code)]
-    pub previews: HashMap<SkinId, RawFrame>,
     scaled_cache: HashMap<(SkinId, MascotState, usize, u32, bool), Arc<PremulFrame>>,
 }
 
@@ -193,24 +204,8 @@ impl AssetBank {
             }
         }
 
-        let mut previews = HashMap::new();
-        for &skin in SkinId::ALL {
-            if let Ok(img) = image::load_from_memory_with_format(cutout_bytes(skin), ImageFormat::Png) {
-                let rgba = img.to_rgba8();
-                previews.insert(
-                    skin,
-                    RawFrame {
-                        width: rgba.width(),
-                        height: rgba.height(),
-                        rgba: rgba.into_raw(),
-                    },
-                );
-            }
-        }
-
         Self {
             sheets,
-            previews,
             scaled_cache: HashMap::new(),
         }
     }
@@ -236,7 +231,6 @@ impl AssetBank {
         let dst_h = ((FRAME_H as f32 * (scale_pct as f32 / 100.0)).round() as u32).max(24);
 
         let mut bgra = vec![0u8; (dst_w * dst_h * 4) as usize];
-        // Ближайший сосед сохраняет четкие пиксельные грани при любом масштабе
         for dy in 0..dst_h {
             let sy = ((dy * raw.height) / dst_h).min(raw.height - 1);
             for dx in 0..dst_w {
@@ -251,10 +245,8 @@ impl AssetBank {
                 let a = raw.rgba[s_off + 3] as u32;
 
                 if a == 0 {
-                    // Прозрачный пиксель (0, 0, 0, 0) пропускает клики насквозь
                     continue;
                 }
-                // Premultiplied BGRA для Win32 UpdateLayeredWindow
                 bgra[d_off] = ((b * a + 127) / 255) as u8;
                 bgra[d_off + 1] = ((g * a + 127) / 255) as u8;
                 bgra[d_off + 2] = ((r * a + 127) / 255) as u8;
@@ -275,7 +267,7 @@ impl AssetBank {
     }
 
     pub fn frame_size(scale: f32) -> (i32, i32) {
-        let scale_pct = (scale.clamp(0.35, 1.80) * 100.0).round() as f32 / 100.0;
+        let scale_pct = (scale.clamp(0.35, 1.80) * 100.0).round() / 100.0;
         (
             ((FRAME_W as f32 * scale_pct).round() as i32).max(24),
             ((FRAME_H as f32 * scale_pct).round() as i32).max(24),
@@ -283,12 +275,12 @@ impl AssetBank {
     }
 
     pub fn baseline_offset(scale: f32) -> i32 {
-        let scale_pct = (scale.clamp(0.35, 1.80) * 100.0).round() as f32 / 100.0;
+        let scale_pct = (scale.clamp(0.35, 1.80) * 100.0).round() / 100.0;
         (BASELINE_Y as f32 * scale_pct).round() as i32
     }
 
     pub fn head_pad(scale: f32) -> i32 {
-        let scale_pct = (scale.clamp(0.35, 1.80) * 100.0).round() as f32 / 100.0;
+        let scale_pct = (scale.clamp(0.35, 1.80) * 100.0).round() / 100.0;
         (56.0 * scale_pct).round() as i32
     }
 }

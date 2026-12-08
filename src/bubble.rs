@@ -4,27 +4,31 @@ use crate::assets::ui_font_bytes;
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 use windows::core::w;
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, POINT, RECT, SIZE};
+use windows::Win32::Foundation::{COLORREF, HANDLE, HINSTANCE, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
     AddFontMemResourceEx, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC,
-    DeleteObject, DrawTextW, GetDC, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
-    AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
-    DT_CALCRECT, DT_CENTER, DT_WORDBREAK, FF_SWISS, FW_SEMIBOLD, HBITMAP, HFONT,
+    DeleteObject, DrawTextW, GetDC, GetMonitorInfoW, MonitorFromPoint, ReleaseDC,
+    RemoveFontMemResourceEx, SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+    DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER, DT_WORDBREAK,
+    FF_SWISS, FW_SEMIBOLD, HBITMAP, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, RegisterClassW, ShowWindow, UpdateLayeredWindow,
-    CS_HREDRAW, CS_VREDRAW, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, RegisterClassW, SetWindowPos,
+    ShowWindow, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, SM_CXSCREEN,
+    SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 pub struct SpeechBubble {
     hwnd: HWND,
     font: HFONT,
+    font_mem_handle: HANDLE,
     visible: bool,
     pub light_theme: bool,
     pub sticky_text: String,
+    pub timer_text: String,
     current_text: String,
     hide_at: Option<Instant>,
     width: i32,
@@ -40,9 +44,28 @@ unsafe extern "system" fn bubble_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
+fn work_area_for_anchor(x: i32, y: i32) -> RECT {
+    unsafe {
+        let mon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(mon, &mut mi).as_bool() {
+            return mi.rcWork;
+        }
+        RECT {
+            left: 0,
+            top: 0,
+            right: GetSystemMetrics(SM_CXSCREEN),
+            bottom: GetSystemMetrics(SM_CYSCREEN),
+        }
+    }
+}
+
 impl SpeechBubble {
     pub fn create(hinstance: HINSTANCE) -> Self {
-        let class_name = w!("PixelMascotBubbleClass");
+        let class_name = w!("ClaudeLimitoedBubbleClass");
         let wc = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(bubble_wnd_proc),
@@ -74,15 +97,15 @@ impl SpeechBubble {
 
         let font_data = ui_font_bytes();
         let mut loaded_count = 0u32;
-        let font_handle = unsafe {
+        let font_mem_handle = unsafe {
             AddFontMemResourceEx(
                 font_data.as_ptr() as *const c_void,
                 font_data.len() as u32,
                 None,
-                &mut loaded_count,
+                &mut loaded_count as *mut u32,
             )
         };
-        let font_face = if !font_handle.0.is_null() && loaded_count > 0 {
+        let font_face = if !font_mem_handle.0.is_null() && loaded_count > 0 {
             w!("Nunito")
         } else {
             w!("Segoe UI")
@@ -110,19 +133,16 @@ impl SpeechBubble {
         Self {
             hwnd,
             font,
+            font_mem_handle,
             visible: false,
             light_theme: false,
             sticky_text: String::new(),
+            timer_text: String::new(),
             current_text: String::new(),
             hide_at: None,
             width: 100,
             height: 40,
         }
-    }
-
-    #[allow(dead_code)]
-    pub fn is_visible(&self) -> bool {
-        self.visible
     }
 
     pub fn set_light_theme(&mut self, light: bool, anchor_x: i32, anchor_y: i32) {
@@ -144,16 +164,42 @@ impl SpeechBubble {
         }
     }
 
+    fn compose_persistent_text(&self) -> Option<String> {
+        match (self.sticky_text.is_empty(), self.timer_text.is_empty()) {
+            (false, false) => Some(format!("📌 {}\n{}", self.sticky_text, self.timer_text)),
+            (false, true) => Some(format!("📌 {}", self.sticky_text)),
+            (true, false) => Some(self.timer_text.clone()),
+            (true, true) => None,
+        }
+    }
+
+    fn show_persistent_or_hide(&mut self, anchor_x: i32, anchor_y: i32) {
+        if let Some(txt) = self.compose_persistent_text() {
+            self.render_and_show(&txt, anchor_x, anchor_y);
+        } else {
+            self.current_text.clear();
+            self.hide();
+        }
+    }
+
     pub fn set_sticky_note(&mut self, text: &str, anchor_x: i32, anchor_y: i32) {
         self.sticky_text = text.trim().to_string();
         self.hide_at = None;
-        if self.sticky_text.is_empty() {
-            self.current_text.clear();
-            self.hide();
-        } else {
-            let formatted = format!("📌 {}", self.sticky_text);
-            self.render_and_show(&formatted, anchor_x, anchor_y);
+        self.show_persistent_or_hide(anchor_x, anchor_y);
+    }
+
+    pub fn set_timer_text(&mut self, text: &str, anchor_x: i32, anchor_y: i32) {
+        let trimmed = text.trim().to_string();
+        let changed = self.timer_text != trimmed;
+        self.timer_text = trimmed;
+        if self.hide_at.is_some() {
+            return;
         }
+        let has_persistent = !self.sticky_text.is_empty() || !self.timer_text.is_empty();
+        if !changed && self.visible == has_persistent {
+            return;
+        }
+        self.show_persistent_or_hide(anchor_x, anchor_y);
     }
 
     pub fn show_message(&mut self, text: &str, anchor_x: i32, anchor_y: i32, duration_ms: u64) {
@@ -165,13 +211,20 @@ impl SpeechBubble {
         if let Some(until) = self.hide_at {
             if Instant::now() >= until {
                 self.hide_at = None;
-                if !self.sticky_text.is_empty() {
-                    let formatted = format!("📌 {}", self.sticky_text);
-                    self.render_and_show(&formatted, anchor_x, anchor_y);
-                } else {
-                    self.hide();
-                }
+                self.show_persistent_or_hide(anchor_x, anchor_y);
             }
+        }
+    }
+
+    fn compute_pos(&self, anchor_x: i32, anchor_y: i32) -> POINT {
+        let work = work_area_for_anchor(anchor_x, anchor_y);
+        let min_x = work.left + 4;
+        let max_x = (work.right - self.width - 4).max(min_x);
+        let min_y = work.top + 4;
+        let max_y = (work.bottom - self.height - 4).max(min_y);
+        POINT {
+            x: (anchor_x - self.width / 2).clamp(min_x, max_x),
+            y: (anchor_y - self.height - 2).clamp(min_y, max_y),
         }
     }
 
@@ -179,20 +232,16 @@ impl SpeechBubble {
         if !self.visible || self.hwnd.0.is_null() {
             return;
         }
-        let x = anchor_x - self.width / 2;
-        let y = (anchor_y - self.height - 2).max(6);
-        let pt_dst = POINT { x, y };
+        let pt_dst = self.compute_pos(anchor_x, anchor_y);
         unsafe {
-            let _ = UpdateLayeredWindow(
+            let _ = SetWindowPos(
                 self.hwnd,
-                None,
-                Some(&pt_dst),
-                None,
-                None,
-                None,
-                COLORREF(0),
-                None,
-                ULW_ALPHA,
+                HWND_TOPMOST,
+                pt_dst.x,
+                pt_dst.y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE,
             );
         }
     }
@@ -212,7 +261,7 @@ impl SpeechBubble {
             let mut calc_rc = RECT {
                 left: 0,
                 top: 0,
-                right: 240,
+                right: 256,
                 bottom: 240,
             };
             DrawTextW(
@@ -222,8 +271,8 @@ impl SpeechBubble {
                 DT_CALCRECT | DT_WORDBREAK | DT_CENTER,
             );
 
-            let w = (calc_rc.right - calc_rc.left + 28).max(96);
-            let h = (calc_rc.bottom - calc_rc.top + 26).max(38);
+            let w = (calc_rc.right - calc_rc.left + 30).max(104);
+            let h = (calc_rc.bottom - calc_rc.top + 28).max(40);
             self.width = w;
             self.height = h;
 
@@ -231,7 +280,7 @@ impl SpeechBubble {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
                     biWidth: w,
-                    biHeight: -h, // top-down DIB
+                    biHeight: -h,
                     biPlanes: 1,
                     biBitCount: 32,
                     biCompression: BI_RGB.0,
@@ -241,8 +290,9 @@ impl SpeechBubble {
             };
 
             let mut bits_ptr: *mut c_void = std::ptr::null_mut();
-            let hbmp: HBITMAP = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
-                .unwrap_or_default();
+            let hbmp: HBITMAP =
+                CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
+                    .unwrap_or_default();
             if hbmp.0.is_null() || bits_ptr.is_null() {
                 SelectObject(mem_dc, old_font);
                 let _ = DeleteDC(mem_dc);
@@ -253,23 +303,29 @@ impl SpeechBubble {
             let pixels = std::slice::from_raw_parts_mut(bits_ptr as *mut u8, (w * h * 4) as usize);
             pixels.fill(0);
 
-            // Рисуем закругленную карточку #211D2C с терракотовой рамкой #F26C42 и хвостиком
             let box_bot = h - 9;
             let rad = 9.0f32;
             let cx = w as f32 / 2.0;
+            let mut in_card = vec![false; (w * h) as usize];
+
+            let (border_b, border_g, border_r) = if self.light_theme {
+                (48u8, 90u8, 229u8) // #E55A30
+            } else {
+                (66u8, 108u8, 242u8) // #F26C42
+            };
 
             for y in 0..h {
                 for x in 0..w {
-                    let off = ((y * w + x) * 4) as usize;
-                    // Хвостик внизу
+                    let px_idx = (y * w + x) as usize;
+                    let off = px_idx * 4;
                     if y >= box_bot && y < h - 1 {
                         let dy = (y - box_bot) as f32;
                         let half_w = (7.0 - dy * 0.9).max(0.0);
                         if (x as f32 - cx).abs() <= half_w {
-                            pixels[off] = 66;     // B
-                            pixels[off + 1] = 108; // G
-                            pixels[off + 2] = 242; // R
-                            pixels[off + 3] = 245; // A
+                            pixels[off] = border_b;
+                            pixels[off + 1] = border_g;
+                            pixels[off + 2] = border_r;
+                            pixels[off + 3] = 248;
                         }
                         continue;
                     }
@@ -283,10 +339,13 @@ impl SpeechBubble {
                     let min_y = 1.0f32;
                     let max_y = box_bot as f32;
 
-                    // Расстояние до скругленного прямоугольника
-                    let qx = (fx - (min_x + rad)).min(0.0).abs()
+                    let qx = (fx - (min_x + rad))
+                        .min(0.0)
+                        .abs()
                         .max((fx - (max_x - rad)).max(0.0));
-                    let qy = (fy - (min_y + rad)).min(0.0).abs()
+                    let qy = (fy - (min_y + rad))
+                        .min(0.0)
+                        .abs()
                         .max((fy - (max_y - rad)).max(0.0));
                     let in_corner_x = fx < min_x + rad || fx > max_x - rad;
                     let in_corner_y = fy < min_y + rad || fy > max_y - rad;
@@ -301,26 +360,18 @@ impl SpeechBubble {
                     };
 
                     if dist_edge >= 0.0 {
+                        in_card[px_idx] = true;
                         if dist_edge < 2.2 {
-                            // Терракотовая рамка
-                            if self.light_theme {
-                                pixels[off] = 48;
-                                pixels[off + 1] = 90;
-                                pixels[off + 2] = 229;
-                            } else {
-                                pixels[off] = 66;
-                                pixels[off + 1] = 108;
-                                pixels[off + 2] = 242;
-                            }
+                            pixels[off] = border_b;
+                            pixels[off + 1] = border_g;
+                            pixels[off + 2] = border_r;
                             pixels[off + 3] = 255;
                         } else if self.light_theme {
-                            // Светлая тема: чистый белый #FFFFFF
                             pixels[off] = 255;
                             pixels[off + 1] = 255;
                             pixels[off + 2] = 255;
                             pixels[off + 3] = 255;
                         } else {
-                            // Темная тема: глубокий графит #1B1726
                             pixels[off] = 38;
                             pixels[off + 1] = 23;
                             pixels[off + 2] = 27;
@@ -330,29 +381,28 @@ impl SpeechBubble {
                 }
             }
 
-            // Рисуем текст поверх непрозрачного фона
             SetBkMode(mem_dc, TRANSPARENT);
             let txt_col = if self.light_theme {
-                COLORREF(0x00241A1E) // #1E1A24 темный текст на белом
+                COLORREF(0x00241A1E)
             } else {
-                COLORREF(0x00E0F4FF) // #FFF4E0 светлый текст на темном
+                COLORREF(0x00E0F4FF)
             };
             SetTextColor(mem_dc, txt_col);
             let mut text_rc = RECT {
-                left: 10,
-                top: 7,
-                right: w - 10,
+                left: 11,
+                top: 8,
+                right: w - 11,
                 bottom: box_bot - 5,
             };
             let mut txt_w = wide;
             DrawTextW(mem_dc, &mut txt_w, &mut text_rc, DT_WORDBREAK | DT_CENTER);
 
-            // Восстанавливаем alpha и premultiply внутри карточки (так как GDI DrawTextW обнуляет альфу текста)
+            // Восстанавливаем alpha строго внутри скруглённого контура карточки (без тёмных артефактов в углах).
             for y in 0..h {
                 for x in 0..w {
-                    let off = ((y * w + x) * 4) as usize;
-                    let is_inner = y >= 3 && y < box_bot - 2 && x >= 3 && x < w - 3;
-                    if is_inner && pixels[off + 3] == 0 {
+                    let px_idx = (y * w + x) as usize;
+                    let off = px_idx * 4;
+                    if in_card[px_idx] && pixels[off + 3] == 0 {
                         pixels[off + 3] = 246;
                     }
                     let a = pixels[off + 3] as u32;
@@ -364,9 +414,7 @@ impl SpeechBubble {
                 }
             }
 
-            let dst_x = anchor_x - w / 2;
-            let dst_y = (anchor_y - h - 2).max(6);
-            let pt_dst = POINT { x: dst_x, y: dst_y };
+            let pt_dst = self.compute_pos(anchor_x, anchor_y);
             let pt_src = POINT { x: 0, y: 0 };
             let sz = SIZE { cx: w, cy: h };
             let blend = BLENDFUNCTION {
@@ -395,6 +443,22 @@ impl SpeechBubble {
             let _ = DeleteObject(hbmp);
             let _ = DeleteDC(mem_dc);
             ReleaseDC(None, screen_dc);
+        }
+    }
+}
+
+impl Drop for SpeechBubble {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.font.0.is_null() {
+                let _ = DeleteObject(self.font);
+            }
+            if !self.font_mem_handle.0.is_null() {
+                let _ = RemoveFontMemResourceEx(self.font_mem_handle);
+            }
+            if !self.hwnd.0.is_null() {
+                let _ = DestroyWindow(self.hwnd);
+            }
         }
     }
 }
